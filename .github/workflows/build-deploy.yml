@@ -51,42 +51,44 @@ jobs:
           echo "ref=$REF"           >> $GITHUB_OUTPUT
           echo "Building $APP @ $REF / $SHA"
 
-      - name: Wait for dockerd
+      # trivy es un binario estatico de Go: no necesita daemon de Docker. Antes estos
+      # scans corrian con `docker run aquasec/trivy` contra el dind del runner, que era
+      # lo unico que mantenia vivo a ese sidecar privilegiado despues de sacar kaniko.
+      - name: Instalar trivy
+        env:
+          TRIVY_VERSION: "0.72.0"
         run: |
-          for i in $(seq 1 30); do
-            if docker info >/dev/null 2>&1; then echo "ready"; exit 0; fi
-            sleep 2
-          done
-          echo "dockerd never came up" && exit 1
+          set -euo pipefail
+          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            | tar -xz -C /usr/local/bin trivy
+          trivy --version
 
       # ── Shift-left: escanear ANTES de buildear ────────────────────────────────
       # Detecta el problema en el PR, no cuando la imagen ya corre en produccion.
       #
       # Usa el trivy-server que ya corre en el cluster (namespace trivy-system) en modo
       # cliente/servidor: sin esto cada build se bajaria ~700 MB de base de datos de
-      # vulnerabilidades. Verificado que el runner lo alcanza y que los contenedores
-      # lanzados por el dind heredan el DNS del cluster.
+      # vulnerabilidades. Verificado que el runner lo alcanza.
       #
-      # OJO con los volumenes: `docker run -v` resuelve las rutas en el filesystem del
-      # DIND, no en el del runner. Solo /home/runner/_work esta compartido entre ambos,
-      # y ahi es donde vive $GITHUB_WORKSPACE. Montar cualquier otra ruta da un
-      # directorio vacio y el scan pasa en verde sin haber mirado nada.
+      # El scan apunta directo a $GITHUB_WORKSPACE. Antes se montaba como volumen en un
+      # contenedor lanzado por el dind, y ahi habia una trampa: `docker run -v` resolvia
+      # las rutas en el filesystem del DIND y no en el del runner, asi que montar la
+      # ruta equivocada daba un directorio vacio y el scan pasaba en verde sin haber
+      # mirado nada. Con el binario local esa clase de fallo silencioso desaparece.
       - name: Escaneo de seguridad (informe)
         env:
-          TRIVY: aquasec/trivy:0.72.0
           SERVER: http://trivy-service.trivy-system.svc.cluster.local:4954
         run: |
           echo "── Dependencias y secretos (CRITICAL + HIGH) ──"
-          docker run --rm -v "$GITHUB_WORKSPACE:/scan" "$TRIVY" fs \
+          trivy fs "$GITHUB_WORKSPACE" \
             --server "$SERVER" \
             --scanners vuln,secret \
             --severity CRITICAL,HIGH \
             --ignore-unfixed \
-            --quiet /scan || true
+            --quiet || true
 
       - name: Barrera de seguridad (bloquea el build)
         env:
-          TRIVY: aquasec/trivy:0.72.0
           SERVER: http://trivy-service.trivy-system.svc.cluster.local:4954
         run: |
           FALLO=0
@@ -95,8 +97,8 @@ jobs:
           #    Una vez que entra a una capa de imagen queda en el registry aunque se
           #    borre del codigo despues.
           echo "── Buscando secretos commiteados ──"
-          if ! docker run --rm -v "$GITHUB_WORKSPACE:/scan" "$TRIVY" fs \
-               --scanners secret --exit-code 1 --quiet /scan; then
+          if ! trivy fs "$GITHUB_WORKSPACE" \
+               --scanners secret --exit-code 1 --quiet; then
             echo "::error::Se encontro una credencial en el repositorio. Rotarla Y quitarla del historial."
             FALLO=1
           fi
@@ -105,9 +107,9 @@ jobs:
           #    desarrollador no puede hacer nada al respecto y frenar el deploy por eso
           #    solo entrena a la gente a ignorar la barrera.
           echo "── Buscando CVEs CRITICAL con fix disponible ──"
-          if ! docker run --rm -v "$GITHUB_WORKSPACE:/scan" "$TRIVY" fs \
+          if ! trivy fs "$GITHUB_WORKSPACE" \
                --server "$SERVER" --scanners vuln \
-               --severity CRITICAL --ignore-unfixed --exit-code 1 --quiet /scan; then
+               --severity CRITICAL --ignore-unfixed --exit-code 1 --quiet; then
             echo "::error::Hay CVEs CRITICAL con fix disponible. Actualizar la dependencia."
             FALLO=1
           fi
@@ -124,8 +126,9 @@ jobs:
       # runner. Eso hace que el build sea un pod real: pasa por el control de admision de
       # Kyverno y Falco puede etiquetarlo con namespace y pod.
       #
-      # OJO: el dind del runner TODAVIA hace falta, porque los steps de Trivy siguen
-      # usando `docker run`. Sacarlo es una fase aparte del plan.
+      # Este workflow ya NO usa docker para nada: ni el build ni los scans. El sidecar
+      # dind del runner puede eliminarse (ver arc-runner-set-values.yaml en el repo de
+      # infra) — es la fase que sigue del plan.
       - name: Build & push con BuildKit
         env:
           HARBOR_USER: ${{ secrets.HARBOR_USER }}
