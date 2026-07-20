@@ -59,37 +59,116 @@ jobs:
           done
           echo "dockerd never came up" && exit 1
 
-      - name: Build & push with kaniko
+      # ── Shift-left: escanear ANTES de buildear ────────────────────────────────
+      # Detecta el problema en el PR, no cuando la imagen ya corre en produccion.
+      #
+      # Usa el trivy-server que ya corre en el cluster (namespace trivy-system) en modo
+      # cliente/servidor: sin esto cada build se bajaria ~700 MB de base de datos de
+      # vulnerabilidades. Verificado que el runner lo alcanza y que los contenedores
+      # lanzados por el dind heredan el DNS del cluster.
+      #
+      # OJO con los volumenes: `docker run -v` resuelve las rutas en el filesystem del
+      # DIND, no en el del runner. Solo /home/runner/_work esta compartido entre ambos,
+      # y ahi es donde vive $GITHUB_WORKSPACE. Montar cualquier otra ruta da un
+      # directorio vacio y el scan pasa en verde sin haber mirado nada.
+      - name: Escaneo de seguridad (informe)
+        env:
+          TRIVY: aquasec/trivy:0.72.0
+          SERVER: http://trivy-service.trivy-system.svc.cluster.local:4954
+        run: |
+          echo "── Dependencias y secretos (CRITICAL + HIGH) ──"
+          docker run --rm -v "$GITHUB_WORKSPACE:/scan" "$TRIVY" fs \
+            --server "$SERVER" \
+            --scanners vuln,secret \
+            --severity CRITICAL,HIGH \
+            --ignore-unfixed \
+            --quiet /scan || true
+
+      - name: Barrera de seguridad (bloquea el build)
+        env:
+          TRIVY: aquasec/trivy:0.72.0
+          SERVER: http://trivy-service.trivy-system.svc.cluster.local:4954
+        run: |
+          FALLO=0
+
+          # 1. Secretos: cualquier credencial commiteada bloquea, sin excepcion.
+          #    Una vez que entra a una capa de imagen queda en el registry aunque se
+          #    borre del codigo despues.
+          echo "── Buscando secretos commiteados ──"
+          if ! docker run --rm -v "$GITHUB_WORKSPACE:/scan" "$TRIVY" fs \
+               --scanners secret --exit-code 1 --quiet /scan; then
+            echo "::error::Se encontro una credencial en el repositorio. Rotarla Y quitarla del historial."
+            FALLO=1
+          fi
+
+          # 2. CVEs CRITICAL que TIENEN fix. Los que no tienen fix no bloquean: el
+          #    desarrollador no puede hacer nada al respecto y frenar el deploy por eso
+          #    solo entrena a la gente a ignorar la barrera.
+          echo "── Buscando CVEs CRITICAL con fix disponible ──"
+          if ! docker run --rm -v "$GITHUB_WORKSPACE:/scan" "$TRIVY" fs \
+               --server "$SERVER" --scanners vuln \
+               --severity CRITICAL --ignore-unfixed --exit-code 1 --quiet /scan; then
+            echo "::error::Hay CVEs CRITICAL con fix disponible. Actualizar la dependencia."
+            FALLO=1
+          fi
+
+          exit $FALLO
+
+      # Build con BuildKit rootless, NO con kaniko.
+      #
+      # kaniko esta archivado desde 2025-06-03 (repo read-only, ultimo release v1.24.0) y
+      # su imagen acumula 7 CVEs criticos y 70 highs que no se van a arreglar nunca.
+      # Ver k3s_prod/09-cicd/build-pipeline-migration-plan.md en el repo de infra.
+      #
+      # El build corre en `buildkitd` (namespace ci-build del cluster), NO en el dind del
+      # runner. Eso hace que el build sea un pod real: pasa por el control de admision de
+      # Kyverno y Falco puede etiquetarlo con namespace y pod.
+      #
+      # OJO: el dind del runner TODAVIA hace falta, porque los steps de Trivy siguen
+      # usando `docker run`. Sacarlo es una fase aparte del plan.
+      - name: Build & push con BuildKit
         env:
           HARBOR_USER: ${{ secrets.HARBOR_USER }}
           HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+          BUILDKIT_VERSION: "0.31.2"
+          BUILDKIT_ADDR: tcp://buildkitd.ci-build.svc.cluster.local:1234
         run: |
-          # Build config.json safely with jq — el robot user de Harbor tiene `$`
-          # que causa expansion issues en heredocs/shell strings.
-          mkdir -p "$GITHUB_WORKSPACE/.kaniko-config"
+          set -euo pipefail
+
+          curl -fsSL "https://github.com/moby/buildkit/releases/download/v${BUILDKIT_VERSION}/buildkit-v${BUILDKIT_VERSION}.linux-amd64.tar.gz" \
+            | tar -xz -C /tmp bin/buildctl
+
+          # La auth la aporta el CLIENTE, no el daemon: buildkitd con un config.json
+          # montado NO alcanza — un buildctl remoto falla con 401. Por eso el
+          # config.json se escribe aca, igual que hacia kaniko.
+          #
+          # Se arma con jq y no con heredoc porque el robot de Harbor tiene un `$` en el
+          # nombre y el shell lo expandiria.
+          mkdir -p ~/.docker
+          trap 'rm -f ~/.docker/config.json' EXIT
           AUTH=$(printf '%s:%s' "$HARBOR_USER" "$HARBOR_PASSWORD" | base64 -w 0)
           jq -n --arg url "$HARBOR" --arg auth "$AUTH" \
-            '{auths: {($url): {auth: $auth}}}' \
-            > "$GITHUB_WORKSPACE/.kaniko-config/config.json"
+            '{auths: {($url): {auth: $auth}}}' > ~/.docker/config.json
 
           IMAGE="${{ steps.meta.outputs.image }}"
-          DESTINATIONS="--destination=${IMAGE}:${{ steps.meta.outputs.sha }} --destination=${IMAGE}:${{ steps.meta.outputs.ref }}"
+          NAMES="${IMAGE}:${{ steps.meta.outputs.sha }},${IMAGE}:${{ steps.meta.outputs.ref }}"
           if [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            DESTINATIONS="$DESTINATIONS --destination=${IMAGE}:latest"
+            NAMES="${NAMES},${IMAGE}:latest"
           fi
 
-          docker run --rm \
-            -v "$GITHUB_WORKSPACE:/workspace" \
-            -v "$GITHUB_WORKSPACE/.kaniko-config:/kaniko/.docker" \
-            gcr.io/kaniko-project/executor:debug \
-            --context=/workspace \
-            --dockerfile=Dockerfile \
-            $DESTINATIONS \
-            --insecure \
-            --build-arg COMMIT_SHA="${{ steps.meta.outputs.sha }}" \
-            --build-arg BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
-          rm -rf "$GITHUB_WORKSPACE/.kaniko-config"
+          # Las comillas dobles alrededor de `name=` son OBLIGATORIAS: el valor lleva
+          # comas y sin ellas el parser CSV de --output las toma como separadores de
+          # opcion. Verificado empujando tres tags en un solo push.
+          #
+          # registry.insecure=true porque Harbor es HTTP cluster-internal. Es el
+          # equivalente del `--insecure` que usaba kaniko.
+          /tmp/bin/buildctl --addr "$BUILDKIT_ADDR" build \
+            --frontend dockerfile.v0 \
+            --local context="$GITHUB_WORKSPACE" \
+            --local dockerfile="$GITHUB_WORKSPACE" \
+            --opt build-arg:COMMIT_SHA="${{ steps.meta.outputs.sha }}" \
+            --opt build-arg:BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --output "type=image,\"name=${NAMES}\",push=true,registry.insecure=true"
 
       - name: Done
         run: |
