@@ -59,9 +59,13 @@ jobs:
           TRIVY_VERSION: "0.72.0"
         run: |
           set -euo pipefail
+          # A /tmp/bin y NO a /usr/local/bin: el runner corre como uid 1001 y
+          # /usr/local/bin es de root (drwxr-xr-x), asi que el tar falla con permiso
+          # denegado. Es el mismo destino que usa buildctl mas abajo.
+          mkdir -p /tmp/bin
           curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
-            | tar -xz -C /usr/local/bin trivy
-          trivy --version
+            | tar -xz -C /tmp/bin trivy
+          /tmp/bin/trivy --version
 
       # ── Shift-left: escanear ANTES de buildear ────────────────────────────────
       # Detecta el problema en el PR, no cuando la imagen ya corre en produccion.
@@ -80,7 +84,7 @@ jobs:
           SERVER: http://trivy-service.trivy-system.svc.cluster.local:4954
         run: |
           echo "── Dependencias y secretos (CRITICAL + HIGH) ──"
-          trivy fs "$GITHUB_WORKSPACE" \
+          /tmp/bin/trivy fs "$GITHUB_WORKSPACE" \
             --server "$SERVER" \
             --scanners vuln,secret \
             --severity CRITICAL,HIGH \
@@ -97,7 +101,7 @@ jobs:
           #    Una vez que entra a una capa de imagen queda en el registry aunque se
           #    borre del codigo despues.
           echo "── Buscando secretos commiteados ──"
-          if ! trivy fs "$GITHUB_WORKSPACE" \
+          if ! /tmp/bin/trivy fs "$GITHUB_WORKSPACE" \
                --scanners secret --exit-code 1 --quiet; then
             echo "::error::Se encontro una credencial en el repositorio. Rotarla Y quitarla del historial."
             FALLO=1
@@ -107,7 +111,7 @@ jobs:
           #    desarrollador no puede hacer nada al respecto y frenar el deploy por eso
           #    solo entrena a la gente a ignorar la barrera.
           echo "── Buscando CVEs CRITICAL con fix disponible ──"
-          if ! trivy fs "$GITHUB_WORKSPACE" \
+          if ! /tmp/bin/trivy fs "$GITHUB_WORKSPACE" \
                --server "$SERVER" --scanners vuln \
                --severity CRITICAL --ignore-unfixed --exit-code 1 --quiet; then
             echo "::error::Hay CVEs CRITICAL con fix disponible. Actualizar la dependencia."
